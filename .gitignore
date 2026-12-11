@@ -3,3 +3,8 @@
 *.tar.gz
 *.sha256
 .DS_Store
+__pycache__/
+*.pyc
+linux-desktop/pkg/
+linux-desktop/src/
+linux-desktop/*.pkg.tar.*

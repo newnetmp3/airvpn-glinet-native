@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AirVPN Split
+GenericName=VPN for selected apps
+Comment=AirVPN WireGuard tunnel that only qBittorrent uses
+Exec=airvpn-split
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+Keywords=AirVPN;WireGuard;VPN;qBittorrent;torrent;
+StartupNotify=true

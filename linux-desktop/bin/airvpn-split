@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Start the AirVPN Split window."""
+import os
+import sys
+
+# Installed layout: /usr/lib/airvpn-split/airvpn_split. Running from the
+# source tree also works.
+for path in ("/usr/lib/airvpn-split",
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")):
+    if os.path.isdir(os.path.join(path, "airvpn_split")):
+        sys.path.insert(0, path)
+        break
+
+from airvpn_split.gui import main  # noqa: E402
+
+sys.exit(main())

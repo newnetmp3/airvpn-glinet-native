@@ -59,3 +59,7 @@ These checks cover the browser injection contract, authentication bridge, genera
 ## Uninstall
 
 Removing the package runs `airvpn-ui-patch remove`, restores the saved native GL.iNet page, and removes the package's background refresh entry.
+
+## Arch Linux desktop app
+
+`linux-desktop/` holds **AirVPN Split**, a separate GTK app for Arch Linux. It is a small replacement for Eddie: a server browser with ranking, and an AirVPN WireGuard tunnel that only apps bound to it (such as qBittorrent) use. See [linux-desktop/README.md](linux-desktop/README.md).

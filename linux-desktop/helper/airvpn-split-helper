@@ -1,0 +1,243 @@
+#!/usr/bin/python3 -I
+"""Privileged helper for AirVPN Split.
+
+Run through pkexec. It manages exactly one WireGuard interface (`airvpn`)
+through wg-quick, and builds the config file itself from strictly validated
+fields, so the unprivileged GUI can never inject commands (PostUp etc.) that
+would run as root.
+
+The tunnel uses its own routing table, so it never becomes the default route:
+only programs bound to the `airvpn` interface or its address (qBittorrent)
+use it. Everything else on the PC keeps using the normal connection.
+
+Actions:
+  connect          read a JSON profile on stdin, write the config, (re)start
+  disconnect       stop the tunnel
+  restart          restart the tunnel with the current config
+  autostart-on     start the tunnel at boot
+  autostart-off    do not start the tunnel at boot
+"""
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+
+IFACE = "airvpn"
+TABLE = 51820
+CONF_DIR = "/etc/wireguard"
+CONF_PATH = CONF_DIR + "/" + IFACE + ".conf"
+MARKER = "# Managed by airvpn-split. Changes here are overwritten on connect."
+SERVICE = "wg-quick@" + IFACE + ".service"
+MAX_INPUT = 16384
+
+# A WireGuard key is 32 bytes in base64: 43 characters plus "=", and the last
+# character before "=" can only be one of these.
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,40}$")
+
+
+class ProfileError(ValueError):
+    pass
+
+
+def _key(profile, field, required=True):
+    value = profile.get(field)
+    if value in (None, "") and not required:
+        return None
+    if not isinstance(value, str) or not KEY_RE.match(value):
+        raise ProfileError("%s is not a valid WireGuard key" % field)
+    return value
+
+
+def _int(profile, field, low, high, default):
+    value = profile.get(field, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ProfileError("%s must be a whole number from %d to %d" % (field, low, high))
+    return value
+
+
+def validate_profile(profile):
+    """Return a cleaned copy of a profile, or raise ProfileError."""
+    if not isinstance(profile, dict):
+        raise ProfileError("profile must be a JSON object")
+
+    addresses = profile.get("addresses")
+    if not isinstance(addresses, list) or not 1 <= len(addresses) <= 2:
+        raise ProfileError("addresses must list one IPv4 and/or one IPv6 address")
+    cleaned_addresses = []
+    seen_versions = set()
+    for raw in addresses:
+        if not isinstance(raw, str):
+            raise ProfileError("address must be text")
+        try:
+            iface = ipaddress.ip_interface(raw.strip())
+        except ValueError:
+            raise ProfileError("invalid tunnel address: %r" % raw)
+        if iface.version in seen_versions:
+            raise ProfileError("only one address per IP version is supported")
+        seen_versions.add(iface.version)
+        cleaned_addresses.append(iface)
+
+    endpoint = profile.get("endpoint_host")
+    if not isinstance(endpoint, str):
+        raise ProfileError("endpoint_host must be text")
+    try:
+        endpoint_ip = ipaddress.ip_address(endpoint.strip().strip("[]"))
+    except ValueError:
+        raise ProfileError("endpoint_host must be an IP address, not a hostname")
+
+    server = profile.get("server_name", "")
+    if server and (not isinstance(server, str) or not SERVER_NAME_RE.match(server)):
+        raise ProfileError("server_name contains unsupported characters")
+
+    return {
+        "private_key": _key(profile, "private_key"),
+        "peer_public_key": _key(profile, "peer_public_key"),
+        "preshared_key": _key(profile, "preshared_key", required=False),
+        "addresses": cleaned_addresses,
+        "endpoint_ip": endpoint_ip,
+        "port": _int(profile, "port", 1, 65535, 1637),
+        "mtu": _int(profile, "mtu", 1280, 1500, 1320),
+        "keepalive": _int(profile, "keepalive", 0, 120, 15),
+        "server_name": server or "",
+    }
+
+
+def _rule_commands(verb, profile):
+    """ip rule commands that send only bound traffic into the tunnel table."""
+    cmds = []
+    for iface in profile["addresses"]:
+        fam = "-4" if iface.version == 4 else "-6"
+        cmds.append("ip %s rule %s from %s table %d" % (fam, verb, iface.ip, TABLE))
+        cmds.append("ip %s rule %s oif %%i table %d" % (fam, verb, TABLE))
+    return cmds
+
+
+def render_config(profile):
+    """Build the wg-quick config text from a validated profile."""
+    p = profile
+    # Delete first so a crashed earlier run never leaves duplicate rules.
+    # wg-quick runs hooks under `set -e`, so the delete must never fail.
+    post_up = "; ".join(
+        "%s 2>/dev/null || true; %s" % (d, a)
+        for d, a in zip(_rule_commands("del", p), _rule_commands("add", p))
+    )
+    post_down = "; ".join(c + " 2>/dev/null || true" for c in _rule_commands("del", p))
+    if p["endpoint_ip"].version == 6:
+        endpoint = "[%s]:%d" % (p["endpoint_ip"], p["port"])
+    else:
+        endpoint = "%s:%d" % (p["endpoint_ip"], p["port"])
+
+    lines = [
+        MARKER,
+        "# Server: %s" % (p["server_name"] or "unknown"),
+        "",
+        "[Interface]",
+        "PrivateKey = %s" % p["private_key"],
+        "Address = %s" % ", ".join(str(a) for a in p["addresses"]),
+        "MTU = %d" % p["mtu"],
+        "# Own routing table: the tunnel never becomes the PC's default route.",
+        "Table = %d" % TABLE,
+        "PostUp = %s" % post_up,
+        "PostDown = %s" % post_down,
+        "",
+        "[Peer]",
+        "PublicKey = %s" % p["peer_public_key"],
+    ]
+    if p["preshared_key"]:
+        lines.append("PresharedKey = %s" % p["preshared_key"])
+    # Route a family into the tunnel table only when the tunnel has an address
+    # in it: adding ::/0 fails outright on a PC with IPv6 turned off.
+    versions = {a.version for a in p["addresses"]}
+    allowed = [net for v, net in ((4, "0.0.0.0/0"), (6, "::/0")) if v in versions]
+    lines += [
+        "Endpoint = %s" % endpoint,
+        "AllowedIPs = %s" % ", ".join(allowed),
+    ]
+    if p["keepalive"]:
+        lines.append("PersistentKeepalive = %d" % p["keepalive"])
+    return "\n".join(lines) + "\n"
+
+
+def write_config(text, path=CONF_PATH):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # Keep a one-time copy of a hand-written config we are about to replace.
+    if os.path.exists(path):
+        with open(path, "r", errors="replace") as fh:
+            first = fh.readline().rstrip("\n")
+        backup = path + ".before-airvpn-split"
+        if first != MARKER and not os.path.exists(backup):
+            os.rename(path, backup)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def fail_with_journal(message):
+    sys.stderr.write(message + "\n")
+    log = subprocess.run(
+        ["journalctl", "-u", SERVICE, "-n", "15", "--no-pager", "-o", "cat"],
+        capture_output=True, text=True,
+    )
+    if log.stdout.strip():
+        sys.stderr.write(log.stdout)
+    return 1
+
+
+def main(argv):
+    if len(argv) != 2:
+        sys.stderr.write(__doc__)
+        return 2
+    action = argv[1]
+    if os.geteuid() != 0:
+        sys.stderr.write("airvpn-split-helper must run as root (through pkexec).\n")
+        return 2
+
+    if action == "connect":
+        raw = sys.stdin.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            sys.stderr.write("profile is too large\n")
+            return 2
+        try:
+            profile = validate_profile(json.loads(raw))
+        except (ValueError, ProfileError) as exc:
+            sys.stderr.write("Invalid profile: %s\n" % exc)
+            return 2
+        write_config(render_config(profile))
+        result = systemctl("restart", SERVICE)
+        if result.returncode != 0:
+            return fail_with_journal("Could not start the tunnel.")
+        return 0
+    if action == "disconnect":
+        result = systemctl("stop", SERVICE)
+        return 0 if result.returncode == 0 else fail_with_journal("Could not stop the tunnel.")
+    if action == "restart":
+        if not os.path.exists(CONF_PATH):
+            sys.stderr.write("No tunnel has been set up yet. Connect to a server first.\n")
+            return 1
+        result = systemctl("restart", SERVICE)
+        return 0 if result.returncode == 0 else fail_with_journal("Could not restart the tunnel.")
+    if action in ("autostart-on", "autostart-off"):
+        verb = "enable" if action == "autostart-on" else "disable"
+        result = systemctl(verb, SERVICE)
+        if result.returncode != 0:
+            sys.stderr.write(result.stderr)
+        return result.returncode
+
+    sys.stderr.write("Unknown action: %s\n" % action)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

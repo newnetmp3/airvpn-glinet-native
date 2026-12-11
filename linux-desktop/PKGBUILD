@@ -1,0 +1,21 @@
+# Build and install from this folder with:  makepkg -si
+pkgname=airvpn-split
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="AirVPN WireGuard tunnel that only chosen apps (e.g. qBittorrent) use, with a server browser"
+arch=('any')
+license=('GPL-3.0-or-later')
+depends=('python' 'python-gobject' 'gtk4' 'wireguard-tools' 'polkit' 'iputils' 'iproute2' 'curl' 'systemd')
+source=()
+
+package() {
+  cd "$startdir"
+  install -Dm755 bin/airvpn-split "$pkgdir/usr/bin/airvpn-split"
+  install -Dm755 helper/airvpn-split-helper "$pkgdir/usr/lib/airvpn-split/airvpn-split-helper"
+  install -Dm644 airvpn_split/__init__.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/__init__.py"
+  install -Dm644 airvpn_split/core.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/core.py"
+  install -Dm644 airvpn_split/gui.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/gui.py"
+  install -Dm644 data/org.airvpnsplit.helper.policy "$pkgdir/usr/share/polkit-1/actions/org.airvpnsplit.helper.policy"
+  install -Dm644 data/airvpn-split.desktop "$pkgdir/usr/share/applications/airvpn-split.desktop"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
