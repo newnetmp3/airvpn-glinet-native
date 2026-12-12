@@ -187,7 +187,22 @@ class MainWindow(Gtk.ApplicationWindow):
 
         scroller = Gtk.ScrolledWindow(vexpand=True)
         scroller.set_child(self.view)
+        self.table_scroller = scroller
+        # A header click changes the primary sort column or direction; jump to
+        # the top then. Re-sorts while pings come in don't touch these, so they
+        # leave the scroll position alone.
+        view_sorter = self.view.get_sorter()
+        view_sorter.connect("notify::primary-sort-column", self._on_header_sort)
+        view_sorter.connect("notify::primary-sort-order", self._on_header_sort)
         return scroller
+
+    def _on_header_sort(self, *_):
+        # Wait for the list to re-sort before scrolling.
+        GLib.idle_add(self._scroll_to_top)
+
+    def _scroll_to_top(self):
+        self.table_scroller.get_vadjustment().set_value(0)
+        return False
 
     @staticmethod
     def _make_compare(key_fn):
