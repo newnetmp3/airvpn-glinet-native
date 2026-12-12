@@ -611,7 +611,16 @@ class SettingsWindow(Gtk.Window):
             "Brings the tunnel up at boot, before you log in, so qBittorrent never "
             "starts without it.")
 
-        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END, margin_top=12)
+        # The form scrolls so the window fits short screens; its minimum
+        # height is otherwise the whole form and GTK warns when that doesn't
+        # fit. Cancel/Save stay outside the scroll area, always visible.
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      propagate_natural_height=True,
+                                      max_content_height=560, vexpand=True)
+        scroller.set_child(grid)
+
+        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END, margin_start=18,
+                          margin_end=18, margin_top=10, margin_bottom=14)
         cancel = Gtk.Button(label="Cancel")
         cancel.connect("clicked", lambda *_: self.close())
         save = Gtk.Button(label="Save")
@@ -619,9 +628,12 @@ class SettingsWindow(Gtk.Window):
         save.connect("clicked", self._save)
         actions.append(cancel)
         actions.append(save)
-        grid.attach(actions, 0, row, 2, 1)
 
-        self.set_child(grid)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.append(scroller)
+        outer.append(Gtk.Separator())
+        outer.append(actions)
+        self.set_child(outer)
         self._show_profile()
 
     def _show_profile(self):
