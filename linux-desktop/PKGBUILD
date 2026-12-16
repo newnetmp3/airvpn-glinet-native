@@ -1,17 +1,19 @@
 # Build and install from this folder with:  makepkg -si
 pkgname=airvpn-split
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
-pkgdesc="AirVPN WireGuard tunnel that only chosen apps (e.g. qBittorrent) use, with a server browser"
+pkgdesc="AirVPN tunnel (WireGuard or OpenVPN) that only chosen apps (e.g. qBittorrent) use, with a server browser"
 arch=('any')
 license=('GPL-3.0-or-later')
 depends=('python' 'python-gobject' 'gtk4' 'wireguard-tools' 'polkit' 'iputils' 'iproute2' 'curl' 'systemd')
+optdepends=('openvpn: OpenVPN tunnels, for networks that block or slow down WireGuard')
 source=()
 
 package() {
   cd "$startdir"
   install -Dm755 bin/airvpn-split "$pkgdir/usr/bin/airvpn-split"
   install -Dm755 helper/airvpn-split-helper "$pkgdir/usr/lib/airvpn-split/airvpn-split-helper"
+  install -Dm755 helper/airvpn-split-route "$pkgdir/usr/lib/airvpn-split/airvpn-split-route"
   install -Dm644 airvpn_split/__init__.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/__init__.py"
   install -Dm644 airvpn_split/core.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/core.py"
   install -Dm644 airvpn_split/gui.py "$pkgdir/usr/lib/airvpn-split/airvpn_split/gui.py"

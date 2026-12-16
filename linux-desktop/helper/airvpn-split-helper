@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
 """Privileged helper for AirVPN Split.
 
-Run through pkexec. It manages exactly one WireGuard interface (`airvpn`)
-through wg-quick, and builds the config file itself from strictly validated
-fields, so the unprivileged GUI can never inject commands (PostUp etc.) that
+Run through pkexec. It manages exactly one tunnel interface (`airvpn`), run
+either by wg-quick (WireGuard) or by openvpn-client@airvpn (OpenVPN), and
+builds the config file itself from strictly validated fields, so the
+unprivileged GUI can never inject commands (PostUp, up scripts etc.) that
 would run as root.
 
 The tunnel uses its own routing table, so it never becomes the default route:
@@ -11,10 +12,11 @@ only programs bound to the `airvpn` interface or its address (qBittorrent)
 use it. Everything else on the PC keeps using the normal connection.
 
 Actions:
-  connect          read a JSON profile on stdin, write the config, (re)start
-  disconnect       stop the tunnel
+  connect          read a JSON profile on stdin, write the config, (re)start.
+                   "protocol": "openvpn" selects OpenVPN; anything else WireGuard.
+  disconnect       stop the tunnel (either kind)
   restart          restart the tunnel with the current config
-  autostart-on     start the tunnel at boot
+  autostart-on     start the tunnel at boot (the kind connected last)
   autostart-off    do not start the tunnel at boot
 """
 
@@ -24,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 IFACE = "airvpn"
 TABLE = 51820
@@ -31,12 +34,29 @@ CONF_DIR = "/etc/wireguard"
 CONF_PATH = CONF_DIR + "/" + IFACE + ".conf"
 MARKER = "# Managed by airvpn-split. Changes here are overwritten on connect."
 SERVICE = "wg-quick@" + IFACE + ".service"
-MAX_INPUT = 16384
+OVPN_DIR = "/etc/openvpn/client"
+OVPN_PATH = OVPN_DIR + "/" + IFACE + ".conf"
+OVPN_SERVICE = "openvpn-client@" + IFACE + ".service"
+ROUTE_SCRIPT = "/usr/lib/airvpn-split/airvpn-split-route"
+OVPN_START_TIMEOUT = 45
+MAX_INPUT = 32768
 
 # A WireGuard key is 32 bytes in base64: 43 characters plus "=", and the last
 # character before "=" can only be one of these.
 KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,40}$")
+
+# PEM blocks go into the OpenVPN config verbatim, so they may hold nothing but
+# the BEGIN/END lines and base64 (or hex, for the static TLS key) between them.
+# That keeps a "certificate" from smuggling in directives like `up`.
+PEM_TYPES = {
+    "ca": ("CERTIFICATE",),
+    "cert": ("CERTIFICATE",),
+    "key": ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"),
+}
+B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{1,76}$")
+HEX_LINE_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+AUTH_DIGESTS = ("SHA1", "SHA256", "SHA384", "SHA512")
 
 
 class ProfileError(ValueError):
@@ -81,17 +101,8 @@ def validate_profile(profile):
         seen_versions.add(iface.version)
         cleaned_addresses.append(iface)
 
-    endpoint = profile.get("endpoint_host")
-    if not isinstance(endpoint, str):
-        raise ProfileError("endpoint_host must be text")
-    try:
-        endpoint_ip = ipaddress.ip_address(endpoint.strip().strip("[]"))
-    except ValueError:
-        raise ProfileError("endpoint_host must be an IP address, not a hostname")
-
-    server = profile.get("server_name", "")
-    if server and (not isinstance(server, str) or not SERVER_NAME_RE.match(server)):
-        raise ProfileError("server_name contains unsupported characters")
+    endpoint_ip = _endpoint(profile)
+    server = _server_name(profile)
 
     return {
         "private_key": _key(profile, "private_key"),
@@ -104,6 +115,145 @@ def validate_profile(profile):
         "keepalive": _int(profile, "keepalive", 0, 120, 15),
         "server_name": server or "",
     }
+
+
+def _pem(profile, field):
+    """Return a normalized PEM block (possibly a CA chain), or raise."""
+    value = profile.get(field)
+    if not isinstance(value, str) or len(value) > 12000:
+        raise ProfileError("%s must be PEM text" % field)
+    lines = [l.strip() for l in value.strip().splitlines() if l.strip()]
+    out, kind = [], None
+    for line in lines:
+        if kind is None:
+            m = re.match(r"^-----BEGIN ([A-Z ]{3,30})-----$", line)
+            if not m or m.group(1) not in PEM_TYPES[field]:
+                raise ProfileError("%s is not a valid PEM block" % field)
+            kind = m.group(1)
+        elif line == "-----END %s-----" % kind:
+            kind = None
+        elif not B64_LINE_RE.match(line):
+            raise ProfileError("%s contains a line that is not base64" % field)
+        out.append(line)
+    if kind is not None or not out:
+        raise ProfileError("%s is not a complete PEM block" % field)
+    return "\n".join(out)
+
+
+def _static_key(profile):
+    """An OpenVPN static key (tls-auth / tls-crypt): 16 lines of hex."""
+    value = profile.get("tls_key")
+    if not isinstance(value, str):
+        raise ProfileError("tls_key must be text")
+    lines = [l.strip() for l in value.strip().splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+    if (len(lines) != 18 or lines[0] != "-----BEGIN OpenVPN Static key V1-----"
+            or lines[-1] != "-----END OpenVPN Static key V1-----"
+            or not all(HEX_LINE_RE.match(l) for l in lines[1:-1])):
+        raise ProfileError("tls_key is not a valid OpenVPN static key")
+    return "\n".join(lines)
+
+
+def _endpoint(profile):
+    endpoint = profile.get("endpoint_host")
+    if not isinstance(endpoint, str):
+        raise ProfileError("endpoint_host must be text")
+    try:
+        return ipaddress.ip_address(endpoint.strip().strip("[]"))
+    except ValueError:
+        raise ProfileError("endpoint_host must be an IP address, not a hostname")
+
+
+def _server_name(profile):
+    server = profile.get("server_name", "")
+    if server and (not isinstance(server, str) or not SERVER_NAME_RE.match(server)):
+        raise ProfileError("server_name contains unsupported characters")
+    return server or ""
+
+
+def validate_openvpn_profile(profile):
+    """Return a cleaned copy of an OpenVPN profile, or raise ProfileError."""
+    if not isinstance(profile, dict):
+        raise ProfileError("profile must be a JSON object")
+    tls_mode = profile.get("tls_mode")
+    if tls_mode not in ("tls-crypt", "tls-auth"):
+        raise ProfileError("tls_mode must be tls-crypt or tls-auth")
+    proto = profile.get("proto")
+    if proto not in ("tcp", "udp"):
+        raise ProfileError("proto must be tcp or udp")
+    key_direction = profile.get("key_direction", 1)
+    if key_direction not in (0, 1):
+        raise ProfileError("key_direction must be 0 or 1")
+    auth = profile.get("auth", "SHA512")
+    if auth not in AUTH_DIGESTS:
+        raise ProfileError("auth must be one of %s" % ", ".join(AUTH_DIGESTS))
+    ipv6 = profile.get("ipv6", True)
+    if not isinstance(ipv6, bool):
+        raise ProfileError("ipv6 must be true or false")
+    return {
+        "ca": _pem(profile, "ca"),
+        "cert": _pem(profile, "cert"),
+        "key": _pem(profile, "key"),
+        "tls_mode": tls_mode,
+        "tls_key": _static_key(profile),
+        "key_direction": key_direction,
+        "auth": auth,
+        "proto": proto,
+        "endpoint_ip": _endpoint(profile),
+        "port": _int(profile, "port", 1, 65535, 443),
+        "ipv6": ipv6,
+        "server_name": _server_name(profile),
+    }
+
+
+def render_openvpn_config(profile):
+    """Build the OpenVPN client config from a validated profile.
+
+    Every directive is fixed here; only validated values are filled in.
+    route-nopull drops the routes and DNS the server pushes, and the route
+    script puts the tunnel in table 51820 instead, like the WireGuard setup.
+    """
+    p = profile
+    lines = [
+        MARKER,
+        "# Server: %s" % (p["server_name"] or "unknown"),
+        "client",
+        "dev %s" % IFACE,
+        "dev-type tun",
+        "proto %s" % ("tcp-client" if p["proto"] == "tcp" else "udp"),
+        "remote %s %d" % (p["endpoint_ip"], p["port"]),
+        "nobind",
+        "resolv-retry infinite",
+        "persist-key",
+        "persist-tun",
+        "auth-nocache",
+        "remote-cert-tls server",
+        "data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM",
+        "auth %s" % p["auth"],
+        "verb 3",
+        "push-peer-info",
+        "setenv UV_IPV6 %s" % ("yes" if p["ipv6"] else "no"),
+        "# Own routing table: the tunnel never becomes the PC's default route.",
+        "route-nopull",
+        "script-security 2",
+        "up %s" % ROUTE_SCRIPT,
+        "down %s" % ROUTE_SCRIPT,
+    ]
+    if not p["ipv6"]:
+        lines += ['pull-filter ignore "ifconfig-ipv6"', 'pull-filter ignore "route-ipv6"']
+    if p["proto"] == "udp":
+        lines.append("explicit-exit-notify 5")
+    lines += [
+        "<ca>", p["ca"], "</ca>",
+        "<cert>", p["cert"], "</cert>",
+        "<key>", p["key"], "</key>",
+    ]
+    if p["tls_mode"] == "tls-auth":
+        lines += ["key-direction %d" % p["key_direction"],
+                  "<tls-auth>", p["tls_key"], "</tls-auth>"]
+    else:
+        lines += ["<tls-crypt>", p["tls_key"], "</tls-crypt>"]
+    return "\n".join(lines) + "\n"
 
 
 def _rule_commands(verb, profile):
@@ -184,15 +334,76 @@ def systemctl(*args):
     return subprocess.run(["systemctl", *args], capture_output=True, text=True)
 
 
-def fail_with_journal(message):
+def fail_with_journal(message, service=SERVICE):
     sys.stderr.write(message + "\n")
     log = subprocess.run(
-        ["journalctl", "-u", SERVICE, "-n", "15", "--no-pager", "-o", "cat"],
+        ["journalctl", "-u", service, "-n", "15", "--no-pager", "-o", "cat"],
         capture_output=True, text=True,
     )
     if log.stdout.strip():
         sys.stderr.write(log.stdout)
     return 1
+
+
+def _managed(path):
+    try:
+        with open(path, "r", errors="replace") as fh:
+            return fh.readline().rstrip("\n") == MARKER
+    except OSError:
+        return False
+
+
+def current_kind():
+    """Which tunnel kind was connected last: "wireguard", "openvpn" or None.
+
+    Both configs may exist; the newer one written by us is the current kind.
+    """
+    found = []
+    for kind, path in (("wireguard", CONF_PATH), ("openvpn", OVPN_PATH)):
+        if _managed(path):
+            found.append((os.path.getmtime(path), kind))
+    return max(found)[1] if found else None
+
+
+def service_for(kind):
+    return OVPN_SERVICE if kind == "openvpn" else SERVICE
+
+
+def _is_enabled(service):
+    return systemctl("is-enabled", "--quiet", service).returncode == 0
+
+
+def start_service(kind):
+    """(Re)start one kind of tunnel after stopping the other. 0 on success."""
+    service, other = service_for(kind), service_for(
+        "wireguard" if kind == "openvpn" else "openvpn")
+    systemctl("stop", other)
+    # Start at boot follows the kind in use.
+    if _is_enabled(other):
+        systemctl("disable", other)
+        systemctl("enable", service)
+    if kind == "wireguard":
+        result = systemctl("restart", service)
+        if result.returncode != 0:
+            return fail_with_journal("Could not start the tunnel.", service)
+        return 0
+    # OpenVPN keeps retrying a server that doesn't answer, so don't let
+    # systemctl block on it: wait a bounded time for it to report ready.
+    systemctl("reset-failed", service)
+    result = systemctl("restart", "--no-block", service)
+    if result.returncode != 0:
+        return fail_with_journal("Could not start the tunnel.", service)
+    deadline = time.monotonic() + OVPN_START_TIMEOUT
+    while time.monotonic() < deadline:
+        state = systemctl("is-active", service).stdout.strip()
+        if state == "active":
+            return 0
+        if state == "failed":
+            return fail_with_journal("OpenVPN could not start the tunnel.", service)
+        time.sleep(1)
+    systemctl("stop", service)
+    return fail_with_journal("OpenVPN did not connect within %d seconds."
+                             % OVPN_START_TIMEOUT, service)
 
 
 def main(argv):
@@ -210,27 +421,38 @@ def main(argv):
             sys.stderr.write("profile is too large\n")
             return 2
         try:
-            profile = validate_profile(json.loads(raw))
+            data = json.loads(raw)
+            kind = "openvpn" if isinstance(data, dict) and data.get("protocol") == "openvpn" \
+                else "wireguard"
+            if kind == "openvpn":
+                text, path = render_openvpn_config(validate_openvpn_profile(data)), OVPN_PATH
+            else:
+                text, path = render_config(validate_profile(data)), CONF_PATH
         except (ValueError, ProfileError) as exc:
             sys.stderr.write("Invalid profile: %s\n" % exc)
             return 2
-        write_config(render_config(profile))
-        result = systemctl("restart", SERVICE)
-        if result.returncode != 0:
-            return fail_with_journal("Could not start the tunnel.")
-        return 0
+        write_config(text, path)
+        return start_service(kind)
     if action == "disconnect":
-        result = systemctl("stop", SERVICE)
-        return 0 if result.returncode == 0 else fail_with_journal("Could not stop the tunnel.")
+        # A unit that isn't installed (no openvpn package) fails to stop but
+        # isn't running either: only one still active afterwards is an error.
+        for service in (SERVICE, OVPN_SERVICE):
+            systemctl("stop", service)
+        failed = [s for s in (SERVICE, OVPN_SERVICE)
+                  if systemctl("is-active", "--quiet", s).returncode == 0]
+        return fail_with_journal("Could not stop the tunnel.", failed[0]) if failed else 0
     if action == "restart":
-        if not os.path.exists(CONF_PATH):
+        kind = current_kind()
+        if not kind:
             sys.stderr.write("No tunnel has been set up yet. Connect to a server first.\n")
             return 1
-        result = systemctl("restart", SERVICE)
-        return 0 if result.returncode == 0 else fail_with_journal("Could not restart the tunnel.")
+        return start_service(kind)
     if action in ("autostart-on", "autostart-off"):
-        verb = "enable" if action == "autostart-on" else "disable"
-        result = systemctl(verb, SERVICE)
+        if action == "autostart-off":
+            for service in (SERVICE, OVPN_SERVICE):
+                systemctl("disable", service)
+            return 0
+        result = systemctl("enable", service_for(current_kind() or "wireguard"))
         if result.returncode != 0:
             sys.stderr.write(result.stderr)
         return result.returncode

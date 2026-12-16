@@ -5,7 +5,7 @@
 <policyconfig>
   <vendor>AirVPN Split</vendor>
   <action id="org.airvpnsplit.helper">
-    <description>Manage the AirVPN WireGuard tunnel</description>
+    <description>Manage the AirVPN tunnel</description>
     <message>Authentication is required to start, stop or change the AirVPN tunnel</message>
     <icon_name>network-vpn</icon_name>
     <defaults>

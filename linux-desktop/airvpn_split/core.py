@@ -1,7 +1,7 @@
 """AirVPN Split: everything except the GTK window.
 
-Server list, ranking, latency tests, WireGuard profile handling, settings, and
-calls to the privileged helper.
+Server list, ranking, latency tests, WireGuard and OpenVPN profile handling,
+settings, and calls to the privileged helper.
 """
 
 import io
@@ -19,9 +19,11 @@ from dataclasses import dataclass, field
 
 IFACE = "airvpn"
 API = "https://airvpn.org/api"
-USER_AGENT = "airvpn-split/1.0"
+USER_AGENT = "airvpn-split/1.1"
 HELPER = os.environ.get("AIRVPN_SPLIT_HELPER", "/usr/lib/airvpn-split/airvpn-split-helper")
 DEFAULT_PORT = 1637
+DEFAULT_OVPN_PORT = 443
+PROTOCOLS = ("wireguard", "openvpn")
 
 
 # ---------------------------------------------------------------- settings --
@@ -40,6 +42,8 @@ DEFAULT_SETTINGS = {
     "last_server": "",
     "autostart": False,
     "ipv6": True,             # use the profile's IPv6 tunnel address too
+    "protocol": "wireguard",  # or "openvpn"
+    "ovpn_profile": None,     # dict from parse_openvpn_config()
 }
 
 
@@ -151,7 +155,122 @@ def build_helper_profile(profile, server, entry_index=1, ipv6=True):
     }
 
 
-def extract_config_text(payload):
+# --------------------------------------------------------- OpenVPN profiles --
+
+def parse_openvpn_config(text):
+    """Pull the keys and settings AirVPN Split needs out of an AirVPN .ovpn.
+
+    Only the inline certificates and keys, the TLS mode and a few values are
+    kept. Every other directive is ignored: the helper writes its own config.
+    """
+    blocks = {}
+    for tag in ("ca", "cert", "key", "tls-crypt", "tls-auth"):
+        match = re.search(r"<%s>\s*(.*?)\s*</%s>" % (tag, tag), text, re.S)
+        if match:
+            blocks[tag] = match.group(1).strip()
+    for tag in ("ca", "cert", "key"):
+        if tag not in blocks:
+            raise ConfigError("The config has no <%s> block. Use an AirVPN .ovpn file "
+                              "with the certificates included." % tag)
+    if "tls-crypt" in blocks:
+        tls_mode, tls_key = "tls-crypt", blocks["tls-crypt"]
+    elif "tls-auth" in blocks:
+        tls_mode, tls_key = "tls-auth", blocks["tls-auth"]
+    else:
+        raise ConfigError("The config has no <tls-crypt> or <tls-auth> block.")
+
+    directives = {}
+    body = re.sub(r"<([a-z-]+)>.*?</\1>", "", text, flags=re.S)
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        parts = line.split()
+        directives.setdefault(parts[0].lower(), parts[1:])
+
+    proto = (directives.get("proto") or ["udp"])[0].lower()
+    proto = "tcp" if proto.startswith("tcp") else "udp"
+    port = DEFAULT_OVPN_PORT
+    if (directives.get("port") or [""])[0].isdigit():
+        port = int(directives["port"][0])
+    remote = directives.get("remote") or []
+    if len(remote) >= 2 and remote[1].isdigit():
+        port = int(remote[1])
+    if len(remote) >= 3:
+        proto = "tcp" if remote[2].lower().startswith("tcp") else "udp"
+    try:
+        key_direction = int((directives.get("key-direction") or ["1"])[0])
+    except ValueError:
+        key_direction = 1
+    auth = (directives.get("auth") or ["SHA512"])[0].upper()
+
+    return {
+        "ca": blocks["ca"],
+        "cert": blocks["cert"],
+        "key": blocks["key"],
+        "tls_mode": tls_mode,
+        "tls_key": tls_key,
+        "key_direction": key_direction if key_direction in (0, 1) else 1,
+        "auth": auth,
+        "proto": proto,
+        "port": port,
+    }
+
+
+def openvpn_entry_index(tls_mode, entry_index):
+    """AirVPN serves tls-auth on entry IPs 1 and 2, tls-crypt on 3 and 4.
+
+    The imported keys only work with their own pair, so a choice from the
+    other pair is moved to the matching one (1<->3, 2<->4).
+    """
+    index = min(max(int(entry_index or 1), 1), 4)
+    if tls_mode == "tls-crypt" and index <= 2:
+        return index + 2
+    if tls_mode == "tls-auth" and index >= 3:
+        return index - 2
+    return index
+
+
+def build_openvpn_helper_profile(ovpn, server, entry_index=1, ipv6=True):
+    """The JSON the helper gets for OpenVPN: the saved keys pointed at one server.
+
+    AirVPN uses the same certificates on every server, so switching servers
+    only changes the remote address.
+    """
+    index = openvpn_entry_index(ovpn["tls_mode"], entry_index)
+    host = server.entry_ip(index)
+    if not host:
+        raise ConfigError("%s has no IPv4 entry address." % server.name)
+    if len(server.ipv4) < index:
+        raise ConfigError("%s has no entry IP %d, which %s needs."
+                          % (server.name, index, ovpn["tls_mode"]))
+    return {
+        "protocol": "openvpn",
+        "ca": ovpn["ca"],
+        "cert": ovpn["cert"],
+        "key": ovpn["key"],
+        "tls_mode": ovpn["tls_mode"],
+        "tls_key": ovpn["tls_key"],
+        "key_direction": int(ovpn.get("key_direction", 1)),
+        "auth": ovpn.get("auth") or "SHA512",
+        "proto": ovpn.get("proto") or "tcp",
+        "port": int(ovpn.get("port") or DEFAULT_OVPN_PORT),
+        "endpoint_host": host,
+        "ipv6": bool(ipv6),
+        "server_name": server.name,
+    }
+
+
+def config_kind(text):
+    """"wireguard", "openvpn" or None, from a pasted or imported config."""
+    if "[Interface]" in text and "[Peer]" in text:
+        return "wireguard"
+    if "<ca>" in text and "<cert>" in text:
+        return "openvpn"
+    return None
+
+
+def extract_config_text(payload, kind="wireguard"):
     """AirVPN's generator may answer with plain text, a zip, or JSON."""
     if payload[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(payload)) as zf:
@@ -174,6 +293,11 @@ def extract_config_text(payload):
                 if isinstance(data.get(key), str):
                     text = data[key]
                     break
+    if kind == "openvpn":
+        if config_kind(text) != "openvpn":
+            raise ConfigError("AirVPN did not return an OpenVPN config. "
+                              "Check the API key and device name.")
+        return text
     start = text.find("[Interface]")
     if start < 0 or "[Peer]" not in text:
         raise ConfigError("AirVPN did not return a WireGuard config. "
@@ -181,13 +305,21 @@ def extract_config_text(payload):
     return text[start:]
 
 
-def download_profile(api_key, device, server_name, port=DEFAULT_PORT, timeout=30):
-    """Fetch this device's WireGuard config from AirVPN's API."""
+def download_profile(api_key, device, server_name, port=DEFAULT_PORT, timeout=30,
+                     kind="wireguard", proto="tcp", entry_index=3):
+    """Fetch this device's WireGuard or OpenVPN config from AirVPN's API.
+
+    For OpenVPN, entry_index 3 or 4 gets tls-crypt keys, 1 or 2 tls-auth.
+    """
+    if kind == "openvpn":
+        protocol = "openvpn_%d_%s_%d" % (min(max(int(entry_index), 1), 4), proto, port)
+    else:
+        protocol = "wireguard_1_udp_%d" % port
     params = {
         "format": "json",
         "system": "linux",
         "download": "auto",
-        "protocols": "wireguard_1_udp_%d" % port,
+        "protocols": protocol,
         "servers": server_name.lower(),
         "device": device or "default",
         "resolve": "off",
@@ -199,7 +331,7 @@ def download_profile(api_key, device, server_name, port=DEFAULT_PORT, timeout=30
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = resp.read(1 << 20)
-    return extract_config_text(payload)
+    return extract_config_text(payload, kind)
 
 
 # ----------------------------------------------------------------- servers --

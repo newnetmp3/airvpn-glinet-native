@@ -1,7 +1,7 @@
 """AirVPN Split: GTK 4 window.
 
-A small replacement for Eddie for one job: keep an AirVPN WireGuard tunnel up
-that only qBittorrent (or anything else bound to the `airvpn` interface) uses.
+A small replacement for Eddie for one job: keep an AirVPN tunnel (WireGuard or
+OpenVPN) up that only qBittorrent (or anything else bound to the `airvpn` interface) uses.
 """
 
 import threading
@@ -94,7 +94,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.update_status()
         GLib.timeout_add_seconds(2, self._tick)
         self.refresh_servers()
-        if not self.settings.get("profile"):
+        if not self._has_profile():
             GLib.timeout_add(400, lambda: (self.open_settings(first_run=True), False)[1])
 
     # ---------------------------------------------------------------- UI --
@@ -351,12 +351,23 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog = Gtk.AlertDialog(message=title, detail=str(detail))
         dialog.show(self)
 
+    def _openvpn(self):
+        return self.settings.get("protocol") == "openvpn"
+
+    def _has_profile(self):
+        return bool(self.settings.get("ovpn_profile" if self._openvpn() else "profile"))
+
     def _need_profile(self):
-        if self.settings.get("profile"):
+        if self._has_profile():
             return False
-        self._error("Import your AirVPN WireGuard config first",
-                    "Open Settings and import the .conf file from Eddie or AirVPN's "
-                    "Config Generator. Its keys are used for every server.")
+        if self._openvpn():
+            self._error("Import your AirVPN OpenVPN config first",
+                        "Open Settings and import an .ovpn file from AirVPN's Config "
+                        "Generator (Linux, OpenVPN). Its keys are used for every server.")
+        else:
+            self._error("Import your AirVPN WireGuard config first",
+                        "Open Settings and import the .conf file from Eddie or AirVPN's "
+                        "Config Generator. Its keys are used for every server.")
         self.open_settings()
         return True
 
@@ -380,9 +391,11 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.busy or self._need_profile():
             return
         try:
-            payload = core.build_helper_profile(self.settings["profile"], server,
-                                                self.settings.get("entry_index", 1),
-                                                self.settings.get("ipv6", True))
+            build = (core.build_openvpn_helper_profile if self._openvpn()
+                     else core.build_helper_profile)
+            payload = build(self.settings["ovpn_profile" if self._openvpn() else "profile"],
+                            server, self.settings.get("entry_index", 1),
+                            self.settings.get("ipv6", True))
         except (core.ConfigError, KeyError) as exc:
             self._error("Cannot connect", exc)
             return
@@ -484,7 +497,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 "Only programs bound to the “airvpn” interface use the VPN. "
                 "Foundry and everything else always use your normal connection.")
             self.btn_stop.set_sensitive(False)
-            self.btn_reset.set_sensitive(bool(self.settings.get("profile")))
+            self.btn_reset.set_sensitive(self._has_profile())
             return
         self.btn_stop.set_sensitive(True)
         self.btn_reset.set_sensitive(True)
@@ -534,6 +547,7 @@ class SettingsWindow(Gtk.Window):
         self.set_default_size(560, -1)
         s = main.settings
         self.profile = dict(s["profile"]) if s.get("profile") else None
+        self.ovpn = dict(s["ovpn_profile"]) if s.get("ovpn_profile") else None
 
         grid = Gtk.Grid(column_spacing=12, row_spacing=10, margin_start=18, margin_end=18,
                         margin_top=18, margin_bottom=18)
@@ -559,11 +573,20 @@ class SettingsWindow(Gtk.Window):
 
         if first_run:
             intro = Gtk.Label(
-                label="Import the WireGuard config that Eddie or AirVPN's Config Generator "
-                      "gave you. Its keys work for every AirVPN server, so you only do "
-                      "this once.", xalign=0, wrap=True, max_width_chars=60)
+                label="Import the WireGuard config (or OpenVPN .ovpn file) that Eddie or "
+                      "AirVPN's Config Generator gave you. Its keys work for every AirVPN "
+                      "server, so you only do this once.", xalign=0, wrap=True,
+                max_width_chars=60)
             grid.attach(intro, 0, row, 2, 1)
             row += 1
+
+        heading("Protocol")
+        self.protocol = Gtk.DropDown.new_from_strings(["WireGuard (UDP)",
+                                                       "OpenVPN (TCP or UDP)"])
+        self.protocol.set_selected(1 if s.get("protocol") == "openvpn" else 0)
+        add("Tunnel type", self.protocol,
+            "WireGuard is faster. OpenVPN over TCP port 443 looks like ordinary HTTPS, "
+            "so it gets through networks that block or slow down WireGuard.")
 
         heading("WireGuard keys")
         self.profile_label = Gtk.Label(xalign=0, wrap=True)
@@ -573,10 +596,18 @@ class SettingsWindow(Gtk.Window):
         import_btn = Gtk.Button(label="Import .conf file…")
         import_btn.connect("clicked", self._import_file)
         buttons.append(import_btn)
-        paste_btn = Gtk.Button(label="Use pasted config")
-        paste_btn.connect("clicked", self._import_paste)
-        buttons.append(paste_btn)
         grid.attach(buttons, 0, row, 2, 1)
+        row += 1
+
+        heading("OpenVPN keys")
+        self.ovpn_label = Gtk.Label(xalign=0, wrap=True)
+        grid.attach(self.ovpn_label, 0, row, 2, 1)
+        row += 1
+        ovpn_buttons = Gtk.Box(spacing=8)
+        ovpn_btn = Gtk.Button(label="Import .ovpn file…")
+        ovpn_btn.connect("clicked", self._import_file)
+        ovpn_buttons.append(ovpn_btn)
+        grid.attach(ovpn_buttons, 0, row, 2, 1)
         row += 1
         self.paste = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.CHAR,
                                   top_margin=6, bottom_margin=6, left_margin=6,
@@ -584,8 +615,13 @@ class SettingsWindow(Gtk.Window):
         paste_scroll = Gtk.ScrolledWindow(min_content_height=90)
         paste_scroll.set_child(self.paste)
         paste_scroll.add_css_class("frame")
-        expander = Gtk.Expander(label="Paste a config instead")
-        expander.set_child(paste_scroll)
+        paste_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        paste_box.append(paste_scroll)
+        paste_btn = Gtk.Button(label="Use pasted config", halign=Gtk.Align.START)
+        paste_btn.connect("clicked", self._import_paste)
+        paste_box.append(paste_btn)
+        expander = Gtk.Expander(label="Paste a config instead (WireGuard or OpenVPN)")
+        expander.set_child(paste_box)
         grid.attach(expander, 0, row, 2, 1)
         row += 1
 
@@ -596,7 +632,8 @@ class SettingsWindow(Gtk.Window):
         self.device = Gtk.Entry(text=s.get("device", ""), placeholder_text="Default")
         add("Device name", self.device,
             "AirVPN Client Area → Devices. Use a device nothing else connects with.")
-        dl = Gtk.Button(label="Download keys from AirVPN", halign=Gtk.Align.START)
+        dl = Gtk.Button(label="Download keys from AirVPN", halign=Gtk.Align.START,
+                        tooltip_text="Downloads keys for the tunnel type chosen above.")
         dl.connect("clicked", self._download)
         grid.attach(dl, 1, row, 1, 1)
         row += 1
@@ -605,19 +642,30 @@ class SettingsWindow(Gtk.Window):
         port = (self.profile or {}).get("port", core.DEFAULT_PORT)
         self.port = Gtk.SpinButton.new_with_range(1, 65535, 1)
         self.port.set_value(port)
-        add("Server port", self.port,
+        add("WireGuard port", self.port,
             "UDP port on the AirVPN server. 1637 is AirVPN's default for WireGuard.")
+        self.ovpn_port = Gtk.SpinButton.new_with_range(1, 65535, 1)
+        self.ovpn_port.set_value((self.ovpn or {}).get("port", core.DEFAULT_OVPN_PORT))
+        add("OpenVPN port", self.ovpn_port,
+            "443 is the hardest to block: OpenVPN over TCP 443 looks like HTTPS. "
+            "AirVPN also accepts 80, 53, 1194 and others.")
+        self.ovpn_proto = Gtk.DropDown.new_from_strings(["TCP", "UDP"])
+        self.ovpn_proto.set_selected(1 if (self.ovpn or {}).get("proto") == "udp" else 0)
+        add("OpenVPN transport", self.ovpn_proto,
+            "TCP gets through more networks; UDP is faster when it isn't blocked.")
         self.entry = Gtk.DropDown.new_from_strings(["Entry IP 1", "Entry IP 2",
                                                     "Entry IP 3", "Entry IP 4"])
         self.entry.set_selected(max(0, min(3, int(s.get("entry_index", 1)) - 1)))
         add("Server address", self.entry,
-            "Each AirVPN server has four entry IPs. Try another if one is blocked.")
+            "Each AirVPN server has four entry IPs. Try another if one is blocked. "
+            "OpenVPN uses 1-2 with tls-auth keys and 3-4 with tls-crypt keys, and "
+            "moves to the matching pair by itself.")
         self.mtu = Gtk.SpinButton.new_with_range(1280, 1500, 1)
         self.mtu.set_value((self.profile or {}).get("mtu", 1320))
-        add("MTU", self.mtu)
+        add("MTU (WireGuard)", self.mtu)
         self.keepalive = Gtk.SpinButton.new_with_range(0, 120, 1)
         self.keepalive.set_value((self.profile or {}).get("keepalive", 15))
-        add("Keepalive (seconds)", self.keepalive)
+        add("Keepalive (WireGuard, seconds)", self.keepalive)
         self.ipv6 = Gtk.Switch(active=bool(s.get("ipv6", True)), halign=Gtk.Align.START)
         add("Use IPv6 in the tunnel", self.ipv6,
             "Turn off if your PC has IPv6 disabled, or the tunnel fails to start.")
@@ -655,27 +703,48 @@ class SettingsWindow(Gtk.Window):
         p = self.profile
         if not p:
             self.profile_label.set_markup("<b>No keys imported yet.</b>")
-            return
-        self.profile_label.set_text(
-            "Imported. Tunnel address %s · public key %s…"
-            % (", ".join(p["addresses"]), p["peer_public_key"][:10]))
+        else:
+            self.profile_label.set_text(
+                "Imported. Tunnel address %s · public key %s…"
+                % (", ".join(p["addresses"]), p["peer_public_key"][:10]))
+        o = self.ovpn
+        if not o:
+            self.ovpn_label.set_markup("<b>No keys imported yet.</b> Only needed for OpenVPN.")
+        else:
+            self.ovpn_label.set_text(
+                "Imported. %s keys, so entry IPs %s are used."
+                % (o["tls_mode"], "3-4" if o["tls_mode"] == "tls-crypt" else "1-2"))
 
     def _use_text(self, text):
+        kind = core.config_kind(text)
         try:
-            profile = core.parse_wireguard_config(text)
+            if kind == "openvpn":
+                ovpn = core.parse_openvpn_config(text)
+            elif kind == "wireguard":
+                profile = core.parse_wireguard_config(text)
+            else:
+                raise core.ConfigError("It is neither a WireGuard config ([Interface] and "
+                                       "[Peer]) nor an OpenVPN config with <ca> and <cert>.")
         except core.ConfigError as exc:
-            self.main._error("That doesn't look like a WireGuard config", exc)
+            self.main._error("That doesn't look like an AirVPN config", exc)
             return
-        self.profile = profile
-        self.port.set_value(profile["port"])
-        self.mtu.set_value(profile["mtu"])
-        self.keepalive.set_value(profile["keepalive"])
+        if kind == "openvpn":
+            self.ovpn = ovpn
+            self.ovpn_port.set_value(ovpn["port"])
+            self.ovpn_proto.set_selected(1 if ovpn["proto"] == "udp" else 0)
+            self.protocol.set_selected(1)
+        else:
+            self.profile = profile
+            self.port.set_value(profile["port"])
+            self.mtu.set_value(profile["mtu"])
+            self.keepalive.set_value(profile["keepalive"])
         self._show_profile()
 
     def _import_file(self, *_):
-        chooser = Gtk.FileDialog(title="Import WireGuard config")
-        conf_filter = Gtk.FileFilter(name="WireGuard config")
+        chooser = Gtk.FileDialog(title="Import AirVPN config")
+        conf_filter = Gtk.FileFilter(name="WireGuard or OpenVPN config")
         conf_filter.add_pattern("*.conf")
+        conf_filter.add_pattern("*.ovpn")
         filters = Gio.ListStore(item_type=Gtk.FileFilter)
         filters.append(conf_filter)
         chooser.set_filters(filters)
@@ -714,12 +783,19 @@ class SettingsWindow(Gtk.Window):
         if not server:
             self.main._error("The server list isn't loaded yet", "Try again in a moment.")
             return
-        port = int(self.port.get_value())
+        openvpn = self.protocol.get_selected() == 1
+        port = int((self.ovpn_port if openvpn else self.port).get_value())
+        proto = "udp" if self.ovpn_proto.get_selected() == 1 else "tcp"
+        # Entry IP 3 gets tls-crypt keys, the stronger mode; connecting then
+        # uses entry IPs 3-4 whatever is picked below.
+        entry = 3
         device = self.device.get_text().strip()
 
         def work():
             try:
-                text = core.download_profile(key, device, server.name, port)
+                text = core.download_profile(key, device, server.name, port,
+                                             kind="openvpn" if openvpn else "wireguard",
+                                             proto=proto, entry_index=entry)
             except Exception as exc:
                 in_main(self.main._error, "Could not download the config", exc)
                 return
@@ -734,6 +810,11 @@ class SettingsWindow(Gtk.Window):
             self.profile["mtu"] = int(self.mtu.get_value())
             self.profile["keepalive"] = int(self.keepalive.get_value())
         s["profile"] = self.profile
+        if self.ovpn:
+            self.ovpn["port"] = int(self.ovpn_port.get_value())
+            self.ovpn["proto"] = "udp" if self.ovpn_proto.get_selected() == 1 else "tcp"
+        s["ovpn_profile"] = self.ovpn
+        s["protocol"] = "openvpn" if self.protocol.get_selected() == 1 else "wireguard"
         s["api_key"] = self.api_key.get_text().strip()
         s["device"] = self.device.get_text().strip()
         s["entry_index"] = self.entry.get_selected() + 1

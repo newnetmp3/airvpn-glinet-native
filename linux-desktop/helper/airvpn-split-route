@@ -1,0 +1,42 @@
+#!/bin/sh
+# OpenVPN up/down script for AirVPN Split.
+#
+# OpenVPN runs this as root (script-security 2) with the tunnel details in its
+# environment. It does for the OpenVPN tunnel what wg-quick's PostUp/PostDown
+# do for WireGuard: send only traffic bound to the `airvpn` interface, or to
+# its tunnel address, into routing table 51820. The tunnel never becomes the
+# PC's default route, and pushed routes are ignored (route-nopull).
+#
+# Values from the environment are passed to `ip` as single arguments, never
+# through eval, so a malformed value from the server can only make `ip` fail.
+
+IFACE=airvpn
+TABLE=51820
+
+[ "$dev" = "$IFACE" ] || { echo "airvpn-split-route: unexpected device '$dev'" >&2; exit 1; }
+
+rules() {   # rules add|del
+    ip -4 rule del oif "$IFACE" table "$TABLE" 2>/dev/null
+    [ -n "$ifconfig_local" ] && ip -4 rule del from "$ifconfig_local" table "$TABLE" 2>/dev/null
+    ip -6 rule del oif "$IFACE" table "$TABLE" 2>/dev/null
+    [ -n "$ifconfig_ipv6_local" ] && ip -6 rule del from "$ifconfig_ipv6_local" table "$TABLE" 2>/dev/null
+    [ "$1" = add ] || return 0
+
+    ip -4 route replace default dev "$IFACE" table "$TABLE" || return 1
+    ip -4 rule add oif "$IFACE" table "$TABLE" || return 1
+    if [ -n "$ifconfig_local" ]; then
+        ip -4 rule add from "$ifconfig_local" table "$TABLE" || return 1
+    fi
+    if [ -n "$ifconfig_ipv6_local" ]; then
+        ip -6 route replace default dev "$IFACE" table "$TABLE" || return 1
+        ip -6 rule add oif "$IFACE" table "$TABLE" || return 1
+        ip -6 rule add from "$ifconfig_ipv6_local" table "$TABLE" || return 1
+    fi
+    return 0
+}
+
+case "$script_type" in
+    up) rules add ;;
+    down) rules del ;;
+    *) echo "airvpn-split-route: unexpected script_type '$script_type'" >&2; exit 1 ;;
+esac

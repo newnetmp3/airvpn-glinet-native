@@ -45,6 +45,51 @@ AllowedIPs = 0.0.0.0/0,::/0
 PersistentKeepalive = 15
 """ % (PRIV, PUB, PSK)
 
+
+def fake_pem(kind, seed):
+    body = base64.b64encode(bytes([seed]) * 96).decode()
+    return "-----BEGIN %s-----\n%s\n%s\n-----END %s-----" % (kind, body[:64], body[64:], kind)
+
+
+STATIC_KEY = "\n".join(["-----BEGIN OpenVPN Static key V1-----"]
+                       + ["%032x" % (i * 7919) for i in range(16)]
+                       + ["-----END OpenVPN Static key V1-----"])
+
+AIRVPN_OVPN = """# AirVPN config generator
+client
+dev tun
+remote 192.0.2.3 443
+proto tcp
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+auth-nocache
+route-delay 5
+verb 3
+explicit-exit-notify 5
+remote-cert-tls server
+data-ciphers AES-256-GCM:AES-256-CBC
+auth SHA512
+up /tmp/should-be-ignored.sh
+<ca>
+%s
+</ca>
+<cert>
+%s
+</cert>
+<key>
+%s
+</key>
+<tls-crypt>
+#
+# 2048 bit OpenVPN static key
+#
+%s
+</tls-crypt>
+""" % (fake_pem("CERTIFICATE", 4), fake_pem("CERTIFICATE", 5),
+       fake_pem("PRIVATE KEY", 6), STATIC_KEY)
+
 STATUS = {"servers": [
     {"public_name": "Alpha", "country_name": "Switzerland", "country_code": "ch",
      "location": "Zurich", "continent": "Europe", "bw": 100, "bw_max": 1000, "users": 40,
@@ -187,6 +232,108 @@ class Helper(unittest.TestCase):
             with open(path + ".before-airvpn-split") as fh:
                 self.assertIn("my own", fh.read())
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+
+class OpenVPN(unittest.TestCase):
+    def payload(self, entry=1, **over):
+        p = core.build_openvpn_helper_profile(core.parse_openvpn_config(AIRVPN_OVPN),
+                                              core.parse_status(STATUS)[0], entry)
+        p.update(over)
+        return p
+
+    def test_parse(self):
+        o = core.parse_openvpn_config(AIRVPN_OVPN)
+        self.assertEqual((o["tls_mode"], o["proto"], o["port"], o["auth"]),
+                         ("tls-crypt", "tcp", 443, "SHA512"))
+        self.assertTrue(o["ca"].startswith("-----BEGIN CERTIFICATE-----"))
+        self.assertEqual(core.config_kind(AIRVPN_OVPN), "openvpn")
+        self.assertEqual(core.config_kind(EDDIE_CONF), "wireguard")
+        self.assertIsNone(core.config_kind("hello"))
+
+    def test_parse_tls_auth_and_remote_proto(self):
+        text = (AIRVPN_OVPN.replace("tls-crypt>", "tls-auth>")
+                .replace("remote 192.0.2.3 443", "remote 192.0.2.1 80 udp\nkey-direction 1"))
+        o = core.parse_openvpn_config(text)
+        self.assertEqual((o["tls_mode"], o["proto"], o["port"], o["key_direction"]),
+                         ("tls-auth", "udp", 80, 1))
+
+    def test_missing_blocks(self):
+        with self.assertRaises(core.ConfigError):
+            core.parse_openvpn_config(AIRVPN_OVPN.split("<key>")[0])
+
+    def test_entry_pairs(self):
+        self.assertEqual([core.openvpn_entry_index("tls-crypt", i) for i in (1, 2, 3, 4)],
+                         [3, 4, 3, 4])
+        self.assertEqual([core.openvpn_entry_index("tls-auth", i) for i in (1, 2, 3, 4)],
+                         [1, 2, 1, 2])
+        self.assertEqual(self.payload(1)["endpoint_host"], "192.0.2.3")
+        self.assertEqual(self.payload(2)["endpoint_host"], "192.0.2.4")
+        # Beta has only entry IP 1: tls-crypt (entry 3) can't be used there.
+        with self.assertRaises(core.ConfigError):
+            core.build_openvpn_helper_profile(core.parse_openvpn_config(AIRVPN_OVPN),
+                                              core.parse_status(STATUS)[1], 1)
+
+    def test_render(self):
+        text = helper.render_openvpn_config(helper.validate_openvpn_profile(self.payload()))
+        lines = text.splitlines()
+        self.assertEqual(lines[0], helper.MARKER)
+        for want in ("dev airvpn", "proto tcp-client", "remote 192.0.2.3 443", "route-nopull",
+                     "up " + helper.ROUTE_SCRIPT, "down " + helper.ROUTE_SCRIPT,
+                     "auth SHA512", "<tls-crypt>"):
+            self.assertIn(want, lines)
+        # The import's own directives (its `up` script, explicit-exit-notify
+        # for TCP, the comment lines in the static key) are never copied.
+        self.assertNotIn("should-be-ignored", text)
+        self.assertNotIn("explicit-exit-notify", text)
+        self.assertNotIn("2048 bit", text)
+        self.assertEqual([l for l in lines if l.startswith(("up ", "down "))],
+                         ["up " + helper.ROUTE_SCRIPT, "down " + helper.ROUTE_SCRIPT])
+
+    def test_render_udp_tls_auth_no_ipv6(self):
+        text = helper.render_openvpn_config(helper.validate_openvpn_profile(self.payload(
+            proto="udp", tls_mode="tls-auth", key_direction=1, ipv6=False)))
+        for want in ("proto udp", "explicit-exit-notify 5", "key-direction 1", "<tls-auth>",
+                     'pull-filter ignore "ifconfig-ipv6"', "setenv UV_IPV6 no"):
+            self.assertIn(want, text.splitlines())
+
+    def test_rejects_injection(self):
+        ca = fake_pem("CERTIFICATE", 4)
+        bad = [
+            {"ca": ca + "\nup /bin/sh"},
+            {"ca": ca.replace("-----END CERTIFICATE-----", "</ca>\nup /bin/sh\n<ca>")},
+            {"cert": "-----BEGIN CERTIFICATE-----\nscript-security 2\n-----END CERTIFICATE-----"},
+            {"key": fake_pem("CERTIFICATE", 6)},
+            {"key": ca[:-10]},
+            {"tls_key": STATIC_KEY.replace("0" * 32, "up /bin/sh" + "0" * 22, 1)},
+            {"tls_key": "\n".join(STATIC_KEY.splitlines()[:-2] + STATIC_KEY.splitlines()[-1:])},
+            {"tls_mode": "none"}, {"proto": "tcp\nup /bin/sh"}, {"auth": "SHA512\nup x"},
+            {"key_direction": 2}, {"port": 0}, {"ipv6": "yes"},
+            {"endpoint_host": "evil.example.com"}, {"server_name": "x\nup /bin/sh"},
+        ]
+        for override in bad:
+            with self.subTest(override=override):
+                with self.assertRaises(helper.ProfileError):
+                    helper.validate_openvpn_profile(self.payload(**override))
+
+    def test_current_kind_follows_newest_managed_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            wg, ov = os.path.join(d, "wg.conf"), os.path.join(d, "ovpn.conf")
+            old = (helper.CONF_PATH, helper.OVPN_PATH)
+            helper.CONF_PATH, helper.OVPN_PATH = wg, ov
+            try:
+                self.assertIsNone(helper.current_kind())
+                with open(wg, "w") as fh:
+                    fh.write(helper.MARKER + "\n")
+                os.utime(wg, (1000, 1000))
+                self.assertEqual(helper.current_kind(), "wireguard")
+                with open(ov, "w") as fh:
+                    fh.write("# hand-written\n")
+                self.assertEqual(helper.current_kind(), "wireguard")
+                with open(ov, "w") as fh:
+                    fh.write(helper.MARKER + "\n")
+                self.assertEqual(helper.current_kind(), "openvpn")
+            finally:
+                helper.CONF_PATH, helper.OVPN_PATH = old
 
 
 if __name__ == "__main__":
